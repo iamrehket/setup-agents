@@ -3,7 +3,12 @@
     admin off
 }
 :8080 {
-    @agent header_regexp a Host `^(agent-[a-z0-9-]+)--([0-9]+)\.localhost`
+    # Anchored at both ends: a Host like agent-x--80.localhost.example.com
+    # (DNS rebinding) must not match. The proxy itself isn't a target.
+    @agent {
+        header_regexp a Host `^(agent-[a-z0-9-]+)--([0-9]{1,5})\.localhost(:[0-9]{1,5})?$`
+        not header_regexp self Host `^agent-proxy--`
+    }
     handle @agent {
         reverse_proxy {re.a.1}:{re.a.2}
     }

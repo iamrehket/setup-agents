@@ -6,6 +6,7 @@
 #
 #   agent <name> <command...>   run <command> in agent <name>'s container
 #   agent-update <name>         rebuild localhost/<name>-dev with the latest packages
+#   agent-wiki <git args>       git for the wiki (never run plain git in it)
 #   agent-cache <podman args>   manage the shared read-only image cache
 
 typeset -g _AGENT_HOME="${AGENTS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agents}"
@@ -18,21 +19,26 @@ _agent_load_config() {
   source "$_AGENT_HOME/config"
 }
 
-# Which folder is "the project"? Called with the projects folder as $1, when
-# $PWD is already known to be inside it (and not in shared/, wiki/ or agents/).
-# Print the absolute path to mount at /work/<project>. It must be $PWD or one
-# of its parents, below the projects folder. The agent starts in $PWD.
+# Which folder is "the project"? Called with the projects folder as $1 and
+# the current folder as $2, both with symlinks resolved, when $2 is already
+# known to be a project folder (not shared/, wiki/ or agents/). Print the
+# absolute path to mount at /work/<project>: $2 or one of its parents, below
+# the projects folder. The agent starts in $2.
 #
 # The choice decides what the agent can see and which container and storage
 # volume it gets: two folders that map to the same project share them, and
 # can't have an agent open at the same time.
 _agent_project_dir() {
-  local code=$1
+  local code=$1 here=$2
   # TODO: choose how a subfolder maps to its project. For now every folder is
   # its own project, as in the original function: starting in
   # ~/workspace/test-api/src mounts only src, without the repo's .git.
-  print -r -- "$PWD"
+  print -r -- "$here"
 }
+
+# _agent_under PATH BASE: PATH is BASE or inside it. Compared in lowercase,
+# because APFS ignores case: ~/workspace/SHARED is the shared folder too.
+_agent_under() { [[ ${(L)1}/ == "${(L)2}"/* ]] }
 
 agent() {
   emulate -L zsh
@@ -44,29 +50,33 @@ agent() {
   _agent_load_config || return 1
 
   local name=$1; shift
-  local code=$AGENTS_WORKSPACE dir proj rel
-  case "$PWD/" in
-    "$code/shared/"*|"$code/wiki/"*|"$code/agents/"*)
+  # Real paths, so a symlink can't lead past the checks below.
+  local code=${AGENTS_WORKSPACE:A} here=${PWD:A} dir proj rel p
+  if ! _agent_under "$here" "$code" || [[ ${(L)here} == ${(L)code} ]]; then
+    print -u2 "Start this from a project folder in $code."
+    return 1
+  fi
+  for p in shared wiki agents; do
+    if _agent_under "$here" "$code/$p"; then
       print -u2 "Start this from a project folder in $code, not shared, wiki or agents."
-      return 1 ;;
-    "$code/"?*) ;;
-    *) print -u2 "Start this from a project folder in $code."; return 1 ;;
-  esac
+      return 1
+    fi
+  done
 
-  dir=$(_agent_project_dir "$code") || return 1
-  dir=${dir%/}
-  case "$PWD/" in
-    "$dir/"*) ;;
-    *) print -u2 "Project folder $dir doesn't contain $PWD."; return 1 ;;
-  esac
-  case "$dir/" in
-    "$code/"?*) ;;
-    *) print -u2 "Project folder $dir isn't inside $code."; return 1 ;;
-  esac
-  rel=${PWD#"$dir"}
+  dir=$(_agent_project_dir "$code" "$here") || return 1
+  dir=${${dir%/}:A}
+  if ! _agent_under "$here" "$dir"; then
+    print -u2 "Project folder $dir doesn't contain $here."
+    return 1
+  fi
+  if ! _agent_under "$dir" "$code" || [[ ${(L)dir} == ${(L)code} ]]; then
+    print -u2 "Project folder $dir isn't inside $code."
+    return 1
+  fi
+  rel=${here:${#dir}}
   # Lowercase, and only a-z 0-9 -: valid in container names and in the
   # proxy's hostnames (agent-<name>-<project>--<port>.localhost).
-  proj=${dir#"$code"/}
+  proj=${dir:$(( ${#code} + 1 ))}
   proj=${${proj:l}//[^a-z0-9-]/-}
 
   local -a run=(podman run --rm -i --name "agent-$name-$proj")
@@ -109,7 +119,41 @@ agent() {
     )
   fi
 
+  local rc
   "${run[@]}" "localhost/$name-dev" "$@"
+  rc=$?
+  _agent_wiki_commit "agent-$name-$proj"
+  return rc
+}
+
+# When a session ends, commit whatever changed in the wiki, authored as the
+# agent's container, so 'agent-wiki log' shows which agent and project
+# changed what. It's "changes since the last commit": if two sessions
+# overlap, the first to end is credited with both, and edits you made on the
+# Mac go to the next agent that ends. Not signed (they aren't your commits),
+# and your global git hooks don't run on what agents wrote.
+_agent_wiki_commit() {
+  local label=$1 gd=$_AGENT_HOME/wiki.git wt=${AGENTS_WORKSPACE:A}/wiki
+  [[ -d $gd ]] && (( $+commands[git] )) || return 0
+  if [[ -e $wt/.git ]]; then
+    print -u2 "agent: the wiki now contains a .git, which an agent can use to run commands"
+    print -u2 "       on this Mac through plain git. Delete $wt/.git; use agent-wiki."
+  fi
+  local -a g=(git --git-dir="$gd" --work-tree="$wt"
+    -c core.hooksPath=/dev/null -c commit.gpgsign=false
+    -c user.name="$label" -c user.email="$label@agents.localhost")
+  # --ignore-errors: one unaddable path (say, a nested git repo) mustn't stop
+  # the rest from being recorded.
+  local skipped
+  skipped=$("${g[@]}" add -A --ignore-errors 2>&1 >/dev/null |
+    sed -n "s/^error: unable to index file '\(.*\)'\$/\1/p")
+  "${g[@]}" diff --cached --quiet && return 0
+  local msg="Wiki changes after $label"
+  [[ -n $skipped ]] && msg+=$'\n\nNot recorded (git could not add them):\n'$skipped
+  "${g[@]}" commit -q --no-verify -m "$msg" >/dev/null 2>&1 ||
+    print -u2 "agent: couldn't commit wiki changes; 'agent-wiki status' shows them."
+  [[ -n $skipped ]] && print -u2 "agent: wiki changes recorded, except: ${(j:, :)${(f)skipped}}"
+  return 0
 }
 
 # Copy the token from the Keychain into a Podman secret, so it reaches the
@@ -123,6 +167,16 @@ _agent_token_secret() {
   fi
   podman secret rm agent-gh-token >/dev/null 2>&1
   return 1
+}
+
+# git for the wiki. Agents can write to the wiki, so it has no .git of its
+# own: git on the Mac runs hooks and commands named in a repo's .git, and an
+# agent could plant them there. The repository lives here, out of their reach.
+# Don't run plain git inside the wiki folder.
+agent-wiki() {
+  emulate -L zsh
+  _agent_load_config || return 1
+  git --git-dir="$_AGENT_HOME/wiki.git" --work-tree="${AGENTS_WORKSPACE:A}/wiki" "$@"
 }
 
 agent-update() {

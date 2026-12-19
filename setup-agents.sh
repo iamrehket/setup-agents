@@ -373,13 +373,47 @@ step_folders() {
       mkdir -p "$d" && ok "Created $(tilde "$d")" && changed "created $d"
     fi
   done
-  if [ -d "$AGENTS_WORKSPACE/wiki/.git" ]; then
-    ok "The wiki is a git repository"
+  # Agents can write to the wiki, and git on the Mac runs hooks and commands
+  # named in a repo's .git. So the wiki's repository lives outside the
+  # projects folder, where the VM can't reach it, and you use agent-wiki.
+  local wiki="$AGENTS_WORKSPACE/wiki" gd="$CONF_DIR/wiki.git"
+  if [ -e "$wiki/.git" ]; then
+    warn "$(tilde "$wiki/.git") exists. Agents can write to it, and git on this Mac runs"
+    warn "hooks and commands named there, so an agent could run code on your Mac"
+    warn "the next time you use git in the wiki. Don't run git there until it's moved."
+    if [ -e "$gd" ]; then
+      warn "$(tilde "$gd") exists too, so this can't move it. Remove one of them."
+    elif confirm "Move it to $(tilde "$gd"), out of the agents' reach?" yes; then
+      mkdir -p "$CONF_DIR"
+      mv "$wiki/.git" "$gd" &&
+        git --git-dir="$gd" config core.bare false &&
+        git --git-dir="$gd" config core.worktree "$wiki" &&
+        ok "Moved it. Use agent-wiki instead of git for the wiki." &&
+        changed "moved $wiki/.git to $gd"
+      warn "Check $(tilde "$gd")/hooks and $(tilde "$gd")/config for anything you didn't add."
+    fi
+  elif [ -d "$gd" ]; then
+    ok "The wiki's git repository is $(tilde "$gd"), out of the agents' reach"
   elif [ "$HAVE_GIT" = yes ]; then
-    git -C "$AGENTS_WORKSPACE/wiki" init -q && ok "Made the wiki a git repository" &&
-      changed "git init $AGENTS_WORKSPACE/wiki"
-    info "Every agent can write to the wiki. Commit it now and then, and"
-    info "'git diff' shows what agents changed since."
+    mkdir -p "$CONF_DIR"
+    git --git-dir="$gd" init -q &&
+      git --git-dir="$gd" config core.bare false &&
+      git --git-dir="$gd" config core.worktree "$wiki" &&
+      ok "Made a git repository for the wiki at $(tilde "$gd")" &&
+      changed "git repository $gd for $wiki"
+    # A first commit of what's there now, so the first agent isn't credited
+    # with every existing page.
+    if [ -n "$(ls -A "$wiki")" ]; then
+      git --git-dir="$gd" --work-tree="$wiki" add -A &&
+        git --git-dir="$gd" --work-tree="$wiki" -c core.hooksPath=/dev/null \
+          -c commit.gpgsign=false -c user.name=setup-agents \
+          -c user.email=setup-agents@agents.localhost \
+          commit -q --no-verify -m "Wiki before agents" &&
+        ok "Committed the existing pages"
+    fi
+    info "Every agent can write to the wiki. When a session ends, its changes are"
+    info "committed, authored as the agent; 'agent-wiki log -p' shows who changed what."
+    info "Don't run plain git inside the wiki folder; use agent-wiki."
   else
     warn "git isn't installed, so the wiki isn't under version control."
     info "Install it with 'xcode-select --install', then run this again."
@@ -900,6 +934,8 @@ step_verify() {
     run_agent "$s" claude podman run --rm "$TEST_IMAGE" echo nested works
   check "Refuses to start in the wiki" "Start this from a project folder" \
     run_agent "$AGENTS_WORKSPACE/wiki" claude true
+  check "The wiki has no .git an agent could plant commands in" "no wiki git" \
+    sh -c "[ ! -e '$AGENTS_WORKSPACE/wiki/.git' ] && echo no wiki git"
   check "Claude's settings folder is writable" "claude dir ok" \
     run_agent "$s" claude sh -c 'touch ~/.claude/.t && rm ~/.claude/.t && echo claude dir ok'
   if [ -f "$AGENTS_WORKSPACE/shared/agent-rules.md" ]; then
@@ -978,6 +1014,7 @@ finish() {
     info "- Add the GitHub token: security add-generic-password -a \"\$USER\" -s agent-gh-token -w"
   fi
   info "- Update Claude Code later with: agent-update claude"
+  info "- Use agent-wiki, not git, for the wiki: 'agent-wiki log -p' shows each agent's changes"
 
   printf '\n'
   info "${B}What agents can still reach${N}: the internet, your local network, and every"
