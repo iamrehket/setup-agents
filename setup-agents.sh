@@ -782,9 +782,10 @@ seed_wiki_page() {
   # Agents write here. A symlink they planted (even a dangling one, which
   # -e misses) counts as the page being there: cp would follow it and
   # write outside the wiki. The page goes in by renaming a new file into
-  # place: a rename never writes through a symlink at $dest. (macOS mv -n
-  # does replace a dangling one planted meanwhile; the page then lands in
-  # the wiki in its place, and nothing outside is touched.)
+  # place: a rename never writes through a symlink at $dest. -h stops mv
+  # from moving the file into the directory a link planted meanwhile points
+  # to; -n leaves anything else there (macOS replaces only a dangling link,
+  # in place). If the page didn't land as a plain file, $tmp is removed.
   if [ -L "$dest" ]; then
     warn "$page in the wiki is a symlink; left alone."
     return
@@ -794,10 +795,8 @@ seed_wiki_page() {
     return
   fi
   tmp=$(mktemp "$wiki/.setup-agents.XXXXXX") || { bad "Couldn't add $page to the wiki"; return; }
-  # mv -n succeeds without moving when $dest appeared meanwhile; $tmp then
-  # still exists, and it's removed.
   if cat "$REPO_DIR/files/wiki/$page" >"$tmp" && chmod 644 "$tmp" &&
-    mv -n "$tmp" "$dest" && [ ! -e "$tmp" ]; then
+    mv -h -n "$tmp" "$dest" && [ ! -e "$tmp" ] && [ -f "$dest" ] && [ ! -L "$dest" ]; then
     ok "Added $page to the wiki, for agents"
     changed "$dest"
   else
