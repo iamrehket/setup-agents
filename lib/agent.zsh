@@ -136,20 +136,13 @@ _agent_wiki_commit() {
   local label=$1 wt=${AGENTS_WORKSPACE:A}/wiki
   [[ -d $_AGENT_HOME/wiki.git ]] && (( $+commands[git] )) || return 0
 
-  # Any .git under the wiki is a trap for plain git on this Mac.
-  local -a planted
-  planted=("${(@f)$(find "$wt" -name .git -print 2>/dev/null)}")
-  planted=(${planted:#})
-  if (( $#planted )); then
-    print -ru2 -- "agent: WARNING: the wiki contains git repositories. Through plain git they"
-    print -ru2 -- "       can run commands on this Mac. Don't run git in the wiki; delete:"
-    _agent_print_paths "${planted[@]}"
-  fi
+  # A repository inside the wiki would be recorded as a submodule, and git
+  # can run its config. Record nothing until it's gone.
+  _agent_wiki_clean "$wt" || return 0
 
   local -a g=(-c commit.gpgsign=false
     -c user.name="$label" -c user.email="$label@agents.localhost")
-  # --ignore-errors: one unaddable path (say, a nested git repo) mustn't stop
-  # the rest from being recorded.
+  # --ignore-errors: one unaddable path mustn't stop the rest being recorded.
   local -a skipped
   skipped=("${(@f)$(_agent_wiki_git "${g[@]}" add -A --ignore-errors 2>&1 >/dev/null |
     sed -n "s/^error: unable to index file '\(.*\)'\$/\1/p")}")
@@ -196,12 +189,42 @@ _agent_wiki_git() {
     mkdir -p "$gd/info" && print -r -- '* -filter diff merge' >>"$gd/info/attributes"
   fi
   git --git-dir="$gd" --work-tree="${AGENTS_WORKSPACE:A}/wiki" \
-    -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+    -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+    -c submodule.recurse=false -c diff.ignoreSubmodules=all \
+    -c status.submoduleSummary=false "$@"
+}
+
+# Print git repositories inside the wiki, one per line: any .git (folder or
+# file) and any bare repository (HEAD next to objects/ and refs/). git run
+# in or over one of them can use its config, which an agent wrote.
+_agent_wiki_repos() {
+  local wt=$1 f
+  find "$wt" \( -name .git -o \( -type f -name HEAD \) \) -print 2>/dev/null |
+    while IFS= read -r f; do
+      if [[ ${f:t} == .git ]]; then
+        print -r -- "$f"
+      elif [[ ${f:h:t} != .git && -d ${f:h}/objects && -d ${f:h}/refs ]]; then
+        print -r -- "${f:h}"
+      fi
+    done
+}
+
+# Refuse wiki git while the wiki holds a repository of its own. Prints why.
+_agent_wiki_clean() {
+  local -a found
+  found=("${(@f)$(_agent_wiki_repos "$1")}")
+  found=(${found:#})
+  (( $#found )) || return 0
+  print -ru2 -- "agent: the wiki contains git repositories, which can run commands on this Mac"
+  print -ru2 -- "       through git. Wiki changes aren't recorded until you delete them:"
+  _agent_print_paths "${found[@]}"
+  return 1
 }
 
 agent-wiki() {
   emulate -L zsh
   _agent_load_config || return 1
+  _agent_wiki_clean "${AGENTS_WORKSPACE:A}/wiki" || return 1
   _agent_wiki_git "$@"
 }
 

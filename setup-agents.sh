@@ -907,7 +907,8 @@ http_probe() {
 
 no_wiki_git() {
   local found
-  found=$(find "$AGENTS_WORKSPACE/wiki" -name .git -print 2>/dev/null | LC_ALL=C tr -d '\000-\011\013-\037\177')
+  found=$(zsh -fc 'source "$1"; _agent_wiki_repos "$2"' _ "$CONF_DIR/agent.zsh" \
+    "$AGENTS_WORKSPACE/wiki" | LC_ALL=C tr -d '\000-\011\013-\037\177')
   if [ -z "$found" ]; then echo no wiki git; else printf 'Found (delete them):\n%s\n' "$found"; fi
 }
 
@@ -947,7 +948,7 @@ step_verify() {
     run_agent "$s" claude podman run --rm "$TEST_IMAGE" echo nested works
   check "Refuses to start in the wiki" "Start this from a project folder" \
     run_agent "$AGENTS_WORKSPACE/wiki" claude true
-  check "The wiki has no .git an agent could plant commands in" "no wiki git" \
+  check "The wiki has no git repository an agent could plant commands in" "no wiki git" \
     no_wiki_git
   check "Claude's settings folder is writable" "claude dir ok" \
     run_agent "$s" claude sh -c 'touch ~/.claude/.t && rm ~/.claude/.t && echo claude dir ok'
