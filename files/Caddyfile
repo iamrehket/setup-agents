@@ -1,0 +1,13 @@
+{
+    auto_https off
+    admin off
+}
+:8080 {
+    @agent header_regexp a Host `^(agent-[a-z0-9-]+)--([0-9]+)\.localhost`
+    handle @agent {
+        reverse_proxy {re.a.1}:{re.a.2}
+    }
+    handle {
+        respond "Unknown agent address" 404
+    }
+}

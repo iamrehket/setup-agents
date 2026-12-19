@@ -1,0 +1,13 @@
+FROM quay.io/podman/stable
+RUN printf '%s\n' '[claude-code]' 'name=Claude Code' \
+    'baseurl=https://downloads.claude.ai/claude-code/rpm/latest' \
+    'enabled=1' 'gpgcheck=1' \
+    'gpgkey=https://downloads.claude.ai/keys/claude-code.asc' \
+    > /etc/yum.repos.d/claude-code.repo \
+ && dnf install -y claude-code git gh podman-compose \
+ && dnf clean all
+USER podman
+# Created here so a new home volume copies it in owned by podman. Otherwise
+# the read-only rules mount at ~/.claude/CLAUDE.md makes Podman create
+# ~/.claude itself, owned by root, and Claude can't write its settings.
+RUN mkdir -p /home/podman/.claude
