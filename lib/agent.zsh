@@ -155,16 +155,19 @@ agent() {
     esac
   fi
 
-  # Commits: the worktree's repository if this is one, and your name and
-  # email from the Mac's git config. Commits are unsigned: your signing key
-  # stays on the Mac. (`git -C /` so this doesn't read the project's .git.)
-  local common gname gemail
+  # Commits: the worktree's repository if this is one, and the name and
+  # email you gave setup. Commits are unsigned: your signing key stays on
+  # the Mac. (No git runs on the Mac here: on a Mac without the developer
+  # tools, /usr/bin/git would pop an install dialog at every start.)
+  local common
   common=$(_agent_worktree_common "$dir" "$code")
   [[ -n $common ]] && run+=(-v "$common:$common")
-  gname=$(git -C / config --global --get user.name 2>/dev/null)
-  gemail=$(git -C / config --global --get user.email 2>/dev/null)
-  [[ -n $gname ]] && run+=(-e "GIT_AUTHOR_NAME=$gname" -e "GIT_COMMITTER_NAME=$gname")
-  [[ -n $gemail ]] && run+=(-e "GIT_AUTHOR_EMAIL=$gemail" -e "GIT_COMMITTER_EMAIL=$gemail")
+  if [[ -n ${AGENT_GIT_NAME-} ]]; then
+    run+=(-e "GIT_AUTHOR_NAME=$AGENT_GIT_NAME" -e "GIT_COMMITTER_NAME=$AGENT_GIT_NAME")
+  fi
+  if [[ -n ${AGENT_GIT_EMAIL-} ]]; then
+    run+=(-e "GIT_AUTHOR_EMAIL=$AGENT_GIT_EMAIL" -e "GIT_COMMITTER_EMAIL=$AGENT_GIT_EMAIL")
+  fi
 
   if [[ $AGENT_LIMITS == yes ]]; then
     run+=(--memory "${AGENT_MEMORY_GB}g" --cpus "$AGENT_CPUS")
@@ -192,6 +195,13 @@ agent() {
   return rc
 }
 
+# Is a working git installed? /usr/bin/git without the developer tools is a
+# stub that opens an install dialog instead of running.
+_agent_have_git() {
+  (( $+commands[git] )) || return 1
+  [[ ${commands[git]} != /usr/bin/git ]] || xcode-select -p >/dev/null 2>&1
+}
+
 # When a session ends, commit whatever changed in the wiki, authored as the
 # agent's container, so 'agent-wiki log' shows which agent and project
 # changed what. It's "changes since the last commit": if two sessions
@@ -200,7 +210,7 @@ agent() {
 # and your global git hooks don't run on what agents wrote.
 _agent_wiki_commit() {
   local label=$1 wt=${AGENTS_WORKSPACE:A}/wiki
-  [[ -d $_AGENT_HOME/wiki.git ]] && (( $+commands[git] )) || return 0
+  [[ -d $_AGENT_HOME/wiki.git ]] && _agent_have_git || return 0
 
   # A repository inside the wiki would be recorded as a submodule, and git
   # can run its config. Record nothing until it's gone.
@@ -310,6 +320,7 @@ _agent_wiki_clean() {
 agent-wiki() {
   emulate -L zsh
   _agent_load_config || return 1
+  _agent_have_git || { print -u2 "agent-wiki: git isn't installed (xcode-select --install)."; return 1; }
   _agent_wiki_clean "${AGENTS_WORKSPACE:A}/wiki" || return 1
   _agent_wiki_git "$@"
 }

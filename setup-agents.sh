@@ -20,7 +20,7 @@ REPO_DIR=$(cd "$(dirname "$0")" && pwd -P)
 CONF_DIR="${AGENTS_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agents}"
 CONF="$CONF_DIR/config"
 ZSHRC="${ZDOTDIR:-$HOME}/.zshrc"
-CONTAINERS_CONF="$HOME/.config/containers/containers.conf"
+CONTAINERS_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/containers/containers.conf"
 CADDY_IMAGE=docker.io/library/caddy:2
 TEST_IMAGE=docker.io/library/alpine:3
 CACHE_IMAGE=localhost/claude-dev
@@ -79,6 +79,14 @@ ask_int() {
         ;;
     esac
   done
+}
+
+# ask_text VAR "Question" default: any text; Enter keeps the default.
+ask_text() {
+  local var=$1 q=$2 def=$3
+  printf '   %s%s: ' "$q" "${def:+ [$def]}"
+  read_answer
+  printf -v "$var" '%s' "${REPLY:-$def}"
 }
 
 # ask_yn VAR "Question" yes|no
@@ -141,6 +149,17 @@ install_file() {
   return 0
 }
 
+# real_path PATH: PATH with symlinks resolved, even if its last parts don't
+# exist yet (the nearest existing parent is resolved).
+real_path() {
+  local p=$1 tail=''
+  while [ ! -d "$p" ] && [ "$p" != / ]; do
+    tail="/$(basename "$p")$tail"
+    p=$(dirname "$p")
+  done
+  printf '%s%s' "$(cd "$p" && pwd -P)" "$tail"
+}
+
 # Show $HOME as ~ for reading.
 tilde() { case $1 in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;; *) printf '%s' "$1" ;; esac; }
 
@@ -160,8 +179,11 @@ EOF
 }
 
 # Folders of the Mac the running machine can see, one per line.
+# findmnt -r writes awkward characters as \xHH (a space is \x20); decode them.
 machine_mounts() {
-  podman machine ssh "$M_NAME" findmnt -rn -t virtiofs -o TARGET 2>/dev/null | tr -d '\r' | sort
+  local line
+  podman machine ssh "$M_NAME" findmnt -rn -t virtiofs -o TARGET 2>/dev/null | tr -d '\r' |
+    while IFS= read -r line; do printf '%b\n' "$line"; done | sort
 }
 
 port_in_use() { lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
@@ -192,6 +214,16 @@ preflight() {
     info "No Podman machine yet. This will create one."
   fi
 
+  LOGIN_SHELL=$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | awk '{print $2}')
+  [ -n "$LOGIN_SHELL" ] || LOGIN_SHELL=${SHELL:-unknown}
+  case $LOGIN_SHELL in
+    */zsh) ok "Your shell is zsh" ;;
+    *)
+      warn "Your login shell is $LOGIN_SHELL. The agent commands are zsh functions, loaded"
+      warn "from ~/.zshrc, so they work only in zsh. Run 'zsh' first, or switch with chsh -s /bin/zsh."
+      ;;
+  esac
+
   HAVE_GIT=no
   if command -v git >/dev/null 2>&1; then
     if [ "$(command -v git)" != /usr/bin/git ] || xcode-select -p >/dev/null 2>&1; then
@@ -208,6 +240,7 @@ load_config() {
   : "${AGENTS_WORKSPACE:=}" "${MACHINE_CPUS:=}" "${MACHINE_MEMORY_GB:=}" "${MACHINE_DISK_GB:=}"
   : "${AGENT_LIMITS:=}" "${AGENT_CPUS:=}" "${AGENT_MEMORY_GB:=}"
   : "${AGENT_GH_TOKEN:=}" "${AGENT_PROXY:=}" "${AGENT_PROXY_PORT:=}" "${AGENT_CACHE:=}"
+  : "${AGENT_GIT_NAME:=}" "${AGENT_GIT_EMAIL:=}"
 }
 
 ask_all() {
@@ -239,6 +272,14 @@ ask_all() {
     fi
     break
   done
+  # Use the real path: the machine shares the folder by this exact path, and
+  # agent resolves symlinks, so a symlinked folder must be stored resolved.
+  local real
+  real=$(real_path "$ws")
+  if [ "$real" != "$ws" ]; then
+    info "$(tilde "$ws") is really $(tilde "$real"); using that."
+    ws=$real
+  fi
   AGENTS_WORKSPACE=$ws
 
   # Machine ---------------------------------------------------------------
@@ -274,6 +315,21 @@ ask_all() {
   if [ -n "$free_gb" ] && [ "$MACHINE_DISK_GB" -gt "$free_gb" ]; then
     warn "That's more than the $free_gb GB free now. The disk only uses space as it fills,"
     warn "so this works until the VM actually stores that much."
+  fi
+
+  # Commit identity ---------------------------------------------------------
+  printf '\n'
+  info "${B}Commits.${N} Agents commit in their project as this name and email."
+  info "Commits are unsigned: your signing key stays on the Mac."
+  local gn='' ge=''
+  if [ "$HAVE_GIT" = yes ]; then
+    gn=$(git -C / config --global --get user.name 2>/dev/null)
+    ge=$(git -C / config --global --get user.email 2>/dev/null)
+  fi
+  ask_text AGENT_GIT_NAME "Name" "${AGENT_GIT_NAME:-$gn}"
+  ask_text AGENT_GIT_EMAIL "Email" "${AGENT_GIT_EMAIL:-$ge}"
+  if [ -z "$AGENT_GIT_NAME" ] || [ -z "$AGENT_GIT_EMAIL" ]; then
+    warn "Without both, git in the agents can't commit until you set them there."
   fi
 
   # Per-agent limits ----------------------------------------------------
@@ -327,6 +383,7 @@ ask_all() {
   else
     printf '   %-20s %s\n' "Each agent" "no limit"
   fi
+  printf '   %-20s %s\n' "Commits as" "${AGENT_GIT_NAME:-?} <${AGENT_GIT_EMAIL:-?}>"
   printf '   %-20s %s\n' "GitHub token" "$([ "$AGENT_GH_TOKEN" = yes ] && echo "from the Keychain" || echo off)"
   printf '   %-20s %s\n' "Proxy" "$([ "$AGENT_PROXY" = yes ] && echo "on port $AGENT_PROXY_PORT" || echo off)"
   printf '   %-20s %s\n' "Shared image cache" "$([ "$AGENT_CACHE" = yes ] && echo on || echo off)"
@@ -348,7 +405,7 @@ save_config() {
     local v
     for v in AGENTS_WORKSPACE MACHINE_CPUS MACHINE_MEMORY_GB MACHINE_DISK_GB \
       AGENT_LIMITS AGENT_CPUS AGENT_MEMORY_GB AGENT_GH_TOKEN \
-      AGENT_PROXY AGENT_PROXY_PORT AGENT_CACHE; do
+      AGENT_PROXY AGENT_PROXY_PORT AGENT_CACHE AGENT_GIT_NAME AGENT_GIT_EMAIL; do
       printf '%s=%q\n' "$v" "${!v}"
     done
   } >"$tmp"
@@ -439,11 +496,11 @@ step_containers_conf() {
 
   local tmp
   tmp=$(mktemp)
-  if [ -f "$CONTAINERS_CONF" ] && grep -q '^[[:space:]]*\[machine\][[:space:]]*$' "$CONTAINERS_CONF"; then
+  if [ -f "$CONTAINERS_CONF" ] && grep -qE '^[[:space:]]*\[machine\][[:space:]]*(#.*)?$' "$CONTAINERS_CONF"; then
     # Replace these four keys in [machine]; keep everything else.
     BLOCK=$block awk '
       /^[[:space:]]*\[/ {
-        insec = ($0 ~ /^[[:space:]]*\[machine\][[:space:]]*$/)
+        insec = ($0 ~ /^[[:space:]]*\[machine\][[:space:]]*(#.*)?$/)
         print
         if (insec) print ENVIRON["BLOCK"]
         next
@@ -665,19 +722,34 @@ step_shell() {
   if [ -n "$old" ]; then
     warn "$(tilde "$ZSHRC") defines these itself:"
     printf '%s\n' "$old" | indent
-    info "They'd be replaced by the installed versions anyway."
-    if confirm "Remove them from $(tilde "$ZSHRC")?" yes; then
-      backup "$ZSHRC"
-      local tmp
-      tmp=$(mktemp)
-      awk '
-        /^[[:space:]]*(function[[:space:]]+)?(agent|agent-update|agent-cache)[[:space:]]*\(\)/ { skip = 1 }
-        skip { if ($0 ~ /^}/) skip = 0; next }
-        { print }
-      ' "$ZSHRC" >"$tmp" && cat "$tmp" >"$ZSHRC" && rm -f "$tmp"
-      ok "Removed them"
-      changed "$ZSHRC: removed old agent functions"
+    info "The installed versions replace them anyway, since they load last."
+    # Remove only blocks of a shape we can be sure of: a header line ending
+    # in '{' and the first '}' alone at the start of a later line, with no
+    # other function header between. Anything else is left for you.
+    local tmp
+    tmp=$(mktemp)
+    if awk '
+      BEGIN { bad = 0 }
+      /^[[:space:]]*(function[[:space:]]+)?(agent|agent-update|agent-cache)[[:space:]]*\(\)/ {
+        if (skip || $0 !~ /\{[[:space:]]*$/) { bad = 1 }
+        skip = 1; next
+      }
+      skip && /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_-]*[[:space:]]*\(\)/ { bad = 1 }
+      skip { if ($0 ~ /^}[[:space:]]*$/) skip = 0; next }
+      { print }
+      END { if (skip || bad) exit 1 }
+    ' "$ZSHRC" >"$tmp" && zsh -n "$tmp" 2>/dev/null; then
+      if confirm "Remove them from $(tilde "$ZSHRC")?" yes; then
+        backup "$ZSHRC"
+        cat "$tmp" >"$ZSHRC"
+        ok "Removed them"
+        changed "$ZSHRC: removed old agent functions"
+      fi
+    else
+      warn "Their layout isn't one this script can remove safely. They do no harm,"
+      warn "but you can delete them by hand at the lines above."
     fi
+    rm -f "$tmp"
   fi
 
   if grep -qF '/agents/agent.zsh' "$ZSHRC" 2>/dev/null; then
@@ -950,8 +1022,12 @@ step_verify() {
     run_agent "$AGENTS_WORKSPACE/wiki" claude true
   check "The wiki has no git repository an agent could plant commands in" "no wiki git" \
     no_wiki_git
-  check "Agents can commit, as you" "commit ok" \
-    run_agent "$s" claude sh -c 'cd "$(mktemp -d)" && git init -q && git commit -q --allow-empty -m t && test -n "$(git log -1 --format=%ae)" && echo commit ok'
+  if [ -n "$AGENT_GIT_NAME" ] && [ -n "$AGENT_GIT_EMAIL" ]; then
+    check "Agents can commit as $AGENT_GIT_NAME" "commit ok" \
+      run_agent "$s" claude sh -c 'cd "$(mktemp -d)" && git init -q && git commit -q --allow-empty -m t && test -n "$(git log -1 --format=%ae)" && echo commit ok'
+  else
+    warn "Skipped the commit check: no name and email for agents' commits."
+  fi
   check "Claude's settings folder is writable" "claude dir ok" \
     run_agent "$s" claude sh -c 'touch ~/.claude/.t && rm ~/.claude/.t && echo claude dir ok'
   if [ -f "$AGENTS_WORKSPACE/shared/agent-rules.md" ]; then
