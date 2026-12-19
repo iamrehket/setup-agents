@@ -87,7 +87,14 @@ real path (symlinks resolved, letter case ignored, as APFS ignores it).
 - **Git runs what a repo's `.git` tells it to.** Hooks, and commands named
   in `.git/config` such as `core.fsmonitor`, run on the Mac when you use git
   there. Agents can write to every folder they have read-write, so the wiki
-  keeps its repository outside (see `agent-wiki`). Project folders are
+  keeps its repository outside (see `agent-wiki`). `agent-wiki` and the
+  session-end commit also skip all git hooks and fsmonitor, and the
+  repository's `info/attributes` turns off filter, diff and merge drivers a
+  planted `.gitattributes` could pick from your global config. A `.git`
+  already in the wiki isn't reused: setup moves it aside to
+  `~/.config/agents/wiki.git.untrusted-*` and starts a fresh repository.
+  `agent` warns, and `--verify` fails, if a `.git` turns up anywhere in the
+  wiki. Project folders are
   different: an agent works on the project, `.git` included, so running git,
   a build or the code itself on the Mac in a project an agent has worked on
   runs whatever it left there. Review agent changes before running them

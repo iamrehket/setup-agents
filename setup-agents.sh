@@ -380,32 +380,39 @@ step_folders() {
   if [ -e "$wiki/.git" ]; then
     warn "$(tilde "$wiki/.git") exists. Agents can write to it, and git on this Mac runs"
     warn "hooks and commands named there, so an agent could run code on your Mac"
-    warn "the next time you use git in the wiki. Don't run git there until it's moved."
-    if [ -e "$gd" ]; then
-      warn "$(tilde "$gd") exists too, so this can't move it. Remove one of them."
-    elif confirm "Move it to $(tilde "$gd"), out of the agents' reach?" yes; then
+    warn "the next time you use git in the wiki. Don't run git there."
+    local q
+    q="$CONF_DIR/wiki.git.untrusted-$(date +%Y%m%d-%H%M%S)"
+    info "It can't be trusted, so it won't be reused. This moves it to"
+    info "$(tilde "$q") (out of the agents' reach, never run by this script)"
+    info "and starts a fresh repository from the pages as they are now."
+    if confirm "Move it aside?" yes; then
       mkdir -p "$CONF_DIR"
-      mv "$wiki/.git" "$gd" &&
-        git --git-dir="$gd" config core.bare false &&
-        git --git-dir="$gd" config core.worktree "$wiki" &&
-        ok "Moved it. Use agent-wiki instead of git for the wiki." &&
-        changed "moved $wiki/.git to $gd"
-      warn "Check $(tilde "$gd")/hooks and $(tilde "$gd")/config for anything you didn't add."
+      mv "$wiki/.git" "$q" && ok "Moved it aside" && changed "moved $wiki/.git to $q"
+      info "Its history is still in there. Look at its hooks/ and config before using"
+      info "git on it, or just delete it."
+    else
+      warn "Left it. Don't run plain git in the wiki."
+      return 0
     fi
-  elif [ -d "$gd" ]; then
+  fi
+  if [ -d "$gd" ]; then
     ok "The wiki's git repository is $(tilde "$gd"), out of the agents' reach"
   elif [ "$HAVE_GIT" = yes ]; then
     mkdir -p "$CONF_DIR"
     git --git-dir="$gd" init -q &&
       git --git-dir="$gd" config core.bare false &&
       git --git-dir="$gd" config core.worktree "$wiki" &&
+      printf '%s\n' '* -filter diff merge' >"$gd/info/attributes" &&
       ok "Made a git repository for the wiki at $(tilde "$gd")" &&
       changed "git repository $gd for $wiki"
     # A first commit of what's there now, so the first agent isn't credited
     # with every existing page.
     if [ -n "$(ls -A "$wiki")" ]; then
-      git --git-dir="$gd" --work-tree="$wiki" add -A &&
+      git --git-dir="$gd" --work-tree="$wiki" -c core.hooksPath=/dev/null \
+        -c core.fsmonitor=false add -A --ignore-errors;
         git --git-dir="$gd" --work-tree="$wiki" -c core.hooksPath=/dev/null \
+          -c core.fsmonitor=false \
           -c commit.gpgsign=false -c user.name=setup-agents \
           -c user.email=setup-agents@agents.localhost \
           commit -q --no-verify -m "Wiki before agents" &&
@@ -898,6 +905,12 @@ http_probe() {
   echo "HTTP $code"
 }
 
+no_wiki_git() {
+  local found
+  found=$(find "$AGENTS_WORKSPACE/wiki" -name .git -print 2>/dev/null | LC_ALL=C tr -d '\000-\011\013-\037\177')
+  if [ -z "$found" ]; then echo no wiki git; else printf 'Found (delete them):\n%s\n' "$found"; fi
+}
+
 sees_only_workspace() {
   [ "$(machine_mounts)" = "$AGENTS_WORKSPACE" ] && echo only-workspace
 }
@@ -935,7 +948,7 @@ step_verify() {
   check "Refuses to start in the wiki" "Start this from a project folder" \
     run_agent "$AGENTS_WORKSPACE/wiki" claude true
   check "The wiki has no .git an agent could plant commands in" "no wiki git" \
-    sh -c "[ ! -e '$AGENTS_WORKSPACE/wiki/.git' ] && echo no wiki git"
+    no_wiki_git
   check "Claude's settings folder is writable" "claude dir ok" \
     run_agent "$s" claude sh -c 'touch ~/.claude/.t && rm ~/.claude/.t && echo claude dir ok'
   if [ -f "$AGENTS_WORKSPACE/shared/agent-rules.md" ]; then

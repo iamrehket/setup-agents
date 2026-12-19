@@ -133,26 +133,37 @@ agent() {
 # Mac go to the next agent that ends. Not signed (they aren't your commits),
 # and your global git hooks don't run on what agents wrote.
 _agent_wiki_commit() {
-  local label=$1 gd=$_AGENT_HOME/wiki.git wt=${AGENTS_WORKSPACE:A}/wiki
-  [[ -d $gd ]] && (( $+commands[git] )) || return 0
-  if [[ -e $wt/.git ]]; then
-    print -u2 "agent: the wiki now contains a .git, which an agent can use to run commands"
-    print -u2 "       on this Mac through plain git. Delete $wt/.git; use agent-wiki."
+  local label=$1 wt=${AGENTS_WORKSPACE:A}/wiki
+  [[ -d $_AGENT_HOME/wiki.git ]] && (( $+commands[git] )) || return 0
+
+  # Any .git under the wiki is a trap for plain git on this Mac.
+  local -a planted
+  planted=("${(@f)$(find "$wt" -name .git -print 2>/dev/null)}")
+  planted=(${planted:#})
+  if (( $#planted )); then
+    print -ru2 -- "agent: WARNING: the wiki contains git repositories. Through plain git they"
+    print -ru2 -- "       can run commands on this Mac. Don't run git in the wiki; delete:"
+    _agent_print_paths "${planted[@]}"
   fi
-  local -a g=(git --git-dir="$gd" --work-tree="$wt"
-    -c core.hooksPath=/dev/null -c commit.gpgsign=false
+
+  local -a g=(-c commit.gpgsign=false
     -c user.name="$label" -c user.email="$label@agents.localhost")
   # --ignore-errors: one unaddable path (say, a nested git repo) mustn't stop
   # the rest from being recorded.
-  local skipped
-  skipped=$("${g[@]}" add -A --ignore-errors 2>&1 >/dev/null |
-    sed -n "s/^error: unable to index file '\(.*\)'\$/\1/p")
-  "${g[@]}" diff --cached --quiet && return 0
+  local -a skipped
+  skipped=("${(@f)$(_agent_wiki_git "${g[@]}" add -A --ignore-errors 2>&1 >/dev/null |
+    sed -n "s/^error: unable to index file '\(.*\)'\$/\1/p")}")
+  skipped=(${skipped:#})
+  skipped=("${(@)skipped//[[:cntrl:]]/?}")
+  _agent_wiki_git diff --cached --quiet && return 0
   local msg="Wiki changes after $label"
-  [[ -n $skipped ]] && msg+=$'\n\nNot recorded (git could not add them):\n'$skipped
-  "${g[@]}" commit -q --no-verify -m "$msg" >/dev/null 2>&1 ||
-    print -u2 "agent: couldn't commit wiki changes; 'agent-wiki status' shows them."
-  [[ -n $skipped ]] && print -u2 "agent: wiki changes recorded, except: ${(j:, :)${(f)skipped}}"
+  (( $#skipped )) && msg+=$'\n\nNot recorded (git could not add them):\n'${(F)skipped}
+  _agent_wiki_git "${g[@]}" commit -q --no-verify -m "$msg" >/dev/null 2>&1 ||
+    print -ru2 -- "agent: couldn't commit wiki changes; 'agent-wiki status' shows them."
+  if (( $#skipped )); then
+    print -ru2 -- "agent: wiki changes recorded, except:"
+    _agent_print_paths "${skipped[@]}"
+  fi
   return 0
 }
 
@@ -171,12 +182,34 @@ _agent_token_secret() {
 
 # git for the wiki. Agents can write to the wiki, so it has no .git of its
 # own: git on the Mac runs hooks and commands named in a repo's .git, and an
-# agent could plant them there. The repository lives here, out of their reach.
-# Don't run plain git inside the wiki folder.
+# agent could plant them there. The repository lives in ~/.config/agents,
+# out of their reach. Don't run plain git anywhere inside the wiki folder.
+#
+# Even so, the files are agent-written, so this git ignores all hooks (yours
+# too: a global pre-commit hook would read config from the wiki) and
+# fsmonitor, and the repo's info/attributes turns off filter, diff and merge
+# drivers that a planted .gitattributes could otherwise pick from your
+# global config (git-lfs, textconv and the like).
+_agent_wiki_git() {
+  local gd=$_AGENT_HOME/wiki.git
+  if [[ ! -f $gd/info/attributes ]] || ! grep -qx '\* -filter diff merge' "$gd/info/attributes"; then
+    mkdir -p "$gd/info" && print -r -- '* -filter diff merge' >>"$gd/info/attributes"
+  fi
+  git --git-dir="$gd" --work-tree="${AGENTS_WORKSPACE:A}/wiki" \
+    -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"
+}
+
 agent-wiki() {
   emulate -L zsh
   _agent_load_config || return 1
-  git --git-dir="$_AGENT_HOME/wiki.git" --work-tree="${AGENTS_WORKSPACE:A}/wiki" "$@"
+  _agent_wiki_git "$@"
+}
+
+# Print agent-chosen paths safely: control characters (terminal escapes)
+# become '?', and each path goes on its own indented line.
+_agent_print_paths() {
+  local p
+  for p in "$@"; do print -ru2 -- "       ${p//[[:cntrl:]]/?}"; done
 }
 
 agent-update() {
