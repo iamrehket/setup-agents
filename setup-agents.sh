@@ -950,6 +950,8 @@ step_verify() {
     run_agent "$AGENTS_WORKSPACE/wiki" claude true
   check "The wiki has no git repository an agent could plant commands in" "no wiki git" \
     no_wiki_git
+  check "Agents can commit, as you" "commit ok" \
+    run_agent "$s" claude sh -c 'cd "$(mktemp -d)" && git init -q && git commit -q --allow-empty -m t && test -n "$(git log -1 --format=%ae)" && echo commit ok'
   check "Claude's settings folder is writable" "claude dir ok" \
     run_agent "$s" claude sh -c 'touch ~/.claude/.t && rm ~/.claude/.t && echo claude dir ok'
   if [ -f "$AGENTS_WORKSPACE/shared/agent-rules.md" ]; then

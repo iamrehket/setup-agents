@@ -49,8 +49,21 @@ agent claude claude --add-dir /shared /wiki
   `http://agent-<name>-<project>--<port>.localhost:8080`, and a shared
   read-only image cache (`agent-cache pull <image>`).
 
-Project names are lowercased, with anything other than `a-z 0-9 -` turned
-into `-`, so they work as container names and proxy hostnames.
+The project is the nearest folder, from where you start up, that has a
+`.git`, so the agent gets the whole repository and can commit; outside a
+repository it's the folder you start in. The agent starts in the folder you
+started from. Project names are lowercased, with anything other than
+`a-z 0-9 -` turned into `-`, so they work as container names and proxy
+hostnames.
+
+**Commits.** Agents commit as you: your name and email come from the Mac's
+git config at each start. Commits are unsigned, because your signing key
+stays on the Mac. Pushing needs the GitHub token option. In a git worktree,
+the main repository's `.git` is mounted too, at its Mac path, so git works;
+that happens only if the main repository's record of the worktree points
+back to the folder you're in. The worktree's own `.git` file is
+agent-writable and could otherwise point another project's repository into
+the container.
 
 ## What it changes
 
@@ -81,9 +94,10 @@ real path (symlinks resolved, letter case ignored, as APFS ignores it).
   an agent starts, so it's `$GH_TOKEN` in the agent but masked in
   `podman inspect`. The agent itself can still read it; use a fine-grained
   token limited to the repositories agents need.
-- **Agents share a home volume** across projects. A session in one project
-  can change settings or hooks that later sessions in other projects use.
-  The rules file is mounted read-only, but the rest of `~/.claude` isn't.
+- **Agents share a home volume** across projects, by choice: one Claude
+  sign-in for everything. The cost is that a session in one project can
+  change settings or hooks that later sessions in other projects use. The
+  rules file is mounted read-only, but the rest of `~/.claude` isn't.
 - **Git runs what a repo's `.git` tells it to.** Hooks, and commands named
   in `.git/config` such as `core.fsmonitor`, run on the Mac when you use git
   there. Agents can write to every folder they have read-write, so the wiki
@@ -95,10 +109,11 @@ real path (symlinks resolved, letter case ignored, as APFS ignores it).
   `~/.config/agents/wiki.git.untrusted-*` and starts a fresh repository.
   `agent` warns, and `--verify` fails, if a `.git` turns up anywhere in the
   wiki. Project folders are
-  different: an agent works on the project, `.git` included, so running git,
-  a build or the code itself on the Mac in a project an agent has worked on
-  runs whatever it left there. Review agent changes before running them
-  outside a container.
+  different, by choice: agents commit, so they get the project's `.git`
+  read-write (for a worktree, the main repository's `.git`, shared by all its
+  worktrees). Running git, a build or the code itself on the Mac in a
+  project an agent has worked on runs whatever it left there, hooks
+  included. Review agent changes before running them outside a container.
 - **What agents can reach:** the internet, your local network, and every
   service on the Mac's localhost. Keep Claude's permission prompts on.
 - Don't run Claude Code's native installer inside the image: it installs

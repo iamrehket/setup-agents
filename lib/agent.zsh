@@ -19,21 +19,65 @@ _agent_load_config() {
   source "$_AGENT_HOME/config"
 }
 
-# Which folder is "the project"? Called with the projects folder as $1 and
-# the current folder as $2, both with symlinks resolved, when $2 is already
-# known to be a project folder (not shared/, wiki/ or agents/). Print the
-# absolute path to mount at /work/<project>: $2 or one of its parents, below
-# the projects folder. The agent starts in $2.
+# Which folder is "the project"? $1 is the projects folder and $2 the current
+# folder, both with symlinks resolved, $2 already checked to be a project
+# folder. Prints the folder to mount at /work/<project>: the nearest one, from
+# $2 up, that has a .git (so the agent can commit), else $2 itself.
 #
-# The choice decides what the agent can see and which container and storage
-# volume it gets: two folders that map to the same project share them, and
-# can't have an agent open at the same time.
+# This walks the folders instead of asking git: `git rev-parse` would read
+# .git/config, which agents can write, and core.worktree there could point
+# the next session at a wider folder.
 _agent_project_dir() {
-  local code=$1 here=$2
-  # TODO: choose how a subfolder maps to its project. For now every folder is
-  # its own project, as in the original function: starting in
-  # ~/workspace/test-api/src mounts only src, without the repo's .git.
+  local code=$1 here=$2 d=$2
+  while _agent_under "$d" "$code" && [[ ${(L)d} != ${(L)code} ]]; do
+    if [[ -e $d/.git ]]; then
+      print -r -- "$d"
+      return
+    fi
+    d=${d:h}
+  done
   print -r -- "$here"
+}
+
+# A git worktree's .git is a file naming a folder inside the main
+# repository's .git, outside this project. For git to work in the agent,
+# that repository's .git is mounted at the same path as on the Mac. Prints
+# it, or nothing if it isn't a worktree or the link can't be trusted.
+#
+# The .git file is agent-writable, so it alone proves nothing: an agent
+# could point it at another project's repository. The proof is the main
+# repository's own record of the worktree (worktrees/<id>/gitdir), which
+# must point back to this folder; an agent working elsewhere can't write it.
+_agent_worktree_common() {
+  local dir=$1 code=$2 line gd back common p
+  [[ -f $dir/.git ]] || return 0
+  IFS= read -r line <"$dir/.git" || return 0
+  [[ $line == 'gitdir: '* ]] || return 0
+  gd=${line#gitdir: }
+  [[ $gd == /* ]] || gd=$dir/$gd
+  gd=${gd:A}
+  if [[ ! -f $gd/gitdir || ! -f $gd/commondir ]]; then
+    print -ru2 -- "agent: $dir/.git points to $gd, which isn't a worktree record; git won't work in the agent."
+    return 0
+  fi
+  IFS= read -r back <"$gd/gitdir"
+  [[ $back == /* ]] || back=$gd/$back
+  if [[ ${(L)${back:A}} != ${(L)dir}/.git ]]; then
+    print -ru2 -- "agent: $dir/.git names a worktree that belongs to another folder; git won't work in the agent."
+    return 0
+  fi
+  IFS= read -r common <"$gd/commondir"
+  [[ $common == /* ]] || common=$gd/$common
+  common=${common:A}
+  if ! _agent_under "$gd" "$common" || ! _agent_under "$common" "$code" ||
+     [[ ${(L)common} == ${(L)code} ]]; then
+    print -ru2 -- "agent: this worktree's repository, $common, is outside $code; git won't work in the agent."
+    return 0
+  fi
+  for p in shared wiki agents; do
+    _agent_under "$common" "$code/$p" && return 0
+  done
+  print -r -- "$common"
 }
 
 # _agent_under PATH BASE: PATH is BASE or inside it. Compared in lowercase,
@@ -100,6 +144,17 @@ agent() {
     esac
   fi
 
+  # Commits: the worktree's repository if this is one, and your name and
+  # email from the Mac's git config. Commits are unsigned: your signing key
+  # stays on the Mac. (`git -C /` so this doesn't read the project's .git.)
+  local common gname gemail
+  common=$(_agent_worktree_common "$dir" "$code")
+  [[ -n $common ]] && run+=(-v "$common:$common")
+  gname=$(git -C / config --global --get user.name 2>/dev/null)
+  gemail=$(git -C / config --global --get user.email 2>/dev/null)
+  [[ -n $gname ]] && run+=(-e "GIT_AUTHOR_NAME=$gname" -e "GIT_COMMITTER_NAME=$gname")
+  [[ -n $gemail ]] && run+=(-e "GIT_AUTHOR_EMAIL=$gemail" -e "GIT_COMMITTER_EMAIL=$gemail")
+
   if [[ $AGENT_LIMITS == yes ]]; then
     run+=(--memory "${AGENT_MEMORY_GB}g" --cpus "$AGENT_CPUS")
   fi
@@ -148,6 +203,22 @@ _agent_wiki_commit() {
     sed -n "s/^error: unable to index file '\(.*\)'\$/\1/p")}")
   skipped=(${skipped:#})
   skipped=("${(@)skipped//[[:cntrl:]]/?}")
+
+  # The scan above can race other sessions still writing to the wiki, so
+  # check what was actually staged: a repository shows up as a gitlink
+  # (mode 160000). Unstage those and record nothing this time.
+  local -a staged links
+  local e
+  staged=("${(@0)$(_agent_wiki_git ls-files -s -z 2>/dev/null)}")
+  for e in "${staged[@]}"; do
+    [[ $e == 160000\ * ]] && links+=("${e#*$'\t'}")
+  done
+  if (( $#links )); then
+    _agent_wiki_git rm -q --cached -- "${links[@]}" >/dev/null 2>&1
+    print -ru2 -- "agent: a git repository appeared in the wiki; nothing was recorded. Delete:"
+    _agent_print_paths "${links[@]}"
+    return 0
+  fi
   _agent_wiki_git diff --cached --quiet && return 0
   local msg="Wiki changes after $label"
   (( $#skipped )) && msg+=$'\n\nNot recorded (git could not add them):\n'${(F)skipped}
@@ -194,19 +265,23 @@ _agent_wiki_git() {
     -c status.submoduleSummary=false "$@"
 }
 
-# Print git repositories inside the wiki, one per line: any .git (folder or
-# file) and any bare repository (HEAD next to objects/ and refs/). git run
-# in or over one of them can use its config, which an agent wrote.
+# Print git repositories inside the wiki, one per line, control characters
+# replaced: any .git (folder, file or link) and any bare repository (HEAD
+# next to objects/ and refs/). Case-insensitive, because APFS is: to git on
+# the Mac, .GIT is .git. Git run in or over one can use its agent-written
+# config. NUL-separated, so a newline in a name can't hide one.
 _agent_wiki_repos() {
   local wt=$1 f
-  find "$wt" \( -name .git -o \( -type f -name HEAD \) \) -print 2>/dev/null |
-    while IFS= read -r f; do
-      if [[ ${f:t} == .git ]]; then
-        print -r -- "$f"
-      elif [[ ${f:h:t} != .git && -d ${f:h}/objects && -d ${f:h}/refs ]]; then
-        print -r -- "${f:h}"
-      fi
-    done
+  local -a hits
+  hits=("${(@0)$(find "$wt" \( -iname .git -o \( -iname HEAD ! -type d \) \) -print0 2>/dev/null)}")
+  for f in "${hits[@]}"; do
+    [[ -n $f ]] || continue
+    if [[ ${(L)f:t} == .git ]]; then
+      print -r -- "${f//[[:cntrl:]]/?}"
+    elif [[ ${(L)f:h:t} != .git && -d ${f:h}/objects && -d ${f:h}/refs ]]; then
+      print -r -- "${${f:h}//[[:cntrl:]]/?}"
+    fi
+  done
 }
 
 # Refuse wiki git while the wiki holds a repository of its own. Prints why.
