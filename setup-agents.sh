@@ -905,6 +905,32 @@ step_proxy() {
 
 # ------------------------------------------------------------------ cache ---
 
+# 0: agent-cache's user (uid 1000) can write the cache and everything at
+# its top level; 3: it can't, but the store holds no images, so nothing is
+# lost by recreating it (the usual case: an empty, root-owned store copied
+# up from the image's /var/lib/shared, before agents mounted it nocopy);
+# 4: it can't, and there are images in it.
+cache_access() {
+  podman run --rm --userns=keep-id:uid=1000,gid=1000 --security-opt label=disable \
+    -v shared-images:/cache:nocopy "$CACHE_IMAGE" sh -c '
+      ok=1
+      test -w /cache || ok=0
+      for f in /cache/* /cache/.[!.]*; do
+        [ -e "$f" ] && { test -w "$f" || ok=0; }
+      done
+      [ $ok = 1 ] && exit 0
+      [ -s /cache/overlay-images/images.json ] && exit 4
+      exit 3'
+}
+
+# Podman on the cache, as agent-cache runs it.
+cache_podman() {
+  podman run --rm --userns=keep-id:uid=1000,gid=1000 --security-opt label=disable \
+    --device /dev/fuse --device /dev/net/tun -v shared-images:/cache:nocopy \
+    "$CACHE_IMAGE" podman --root /cache --storage-driver overlay \
+    --storage-opt overlay.mount_program=/usr/bin/fuse-overlayfs "$@"
+}
+
 step_cache() {
   step "Shared image cache"
   if [ "$AGENT_CACHE" != yes ]; then
@@ -920,9 +946,42 @@ step_cache() {
   if podman volume exists shared-images; then
     ok "Volume shared-images exists"
   else
-    podman run --rm --user root --userns=keep-id:uid=1000,gid=1000 \
-      -v shared-images:/cache "$CACHE_IMAGE" chown 1000:1000 /cache &&
+    podman volume create shared-images >/dev/null &&
       ok "Created volume shared-images" && changed "volume shared-images"
+  fi
+  # A volume made some other way (by hand, or by an earlier setup) may
+  # belong to another user, and then agent-cache can't add images.
+  local st=0
+  cache_access || st=$?
+  case $st in
+    0) ok "agent-cache can write to it" ;;
+    3|4)
+      [ "$st" = 4 ] || info "The volume has an empty image store agent-cache can't write to; recreating it."
+      if [ "$st" = 4 ]; then
+        warn "The volume holds files agent-cache can't write to, made by another user"
+        warn "(an earlier setup, perhaps). Changing owners inside an image store would"
+        warn "break its images; recreating the volume deletes the cached images, and"
+        warn "agent-cache pull fetches them again."
+        confirm "Delete and recreate the volume shared-images?" no || {
+          info "Left as is. agent-cache won't be able to add images."
+          info "Add images with: agent-cache pull <full image name>"
+          return
+        }
+      fi
+      if podman volume rm shared-images >/dev/null &&
+        podman volume create shared-images >/dev/null && cache_access; then
+        ok "Recreated volume shared-images; agent-cache can write to it"
+        changed "volume shared-images: recreated"
+      else
+        bad "Couldn't recreate it. Containers using it must stop first (podman ps)."
+      fi
+      ;;
+    *) bad "Couldn't check the volume shared-images" ;;
+  esac
+  # Agents mount the cache read-only, and their Podman needs the store's
+  # folders to exist there, even with no images in it yet.
+  if [ "$st" -le 4 ] && ! cache_podman images >/dev/null 2>&1; then
+    bad "Couldn't set up the image store in shared-images"
   fi
   info "Add images with: agent-cache pull <full image name>"
 }
@@ -1069,10 +1128,16 @@ step_verify() {
   if [ "$AGENT_CACHE" = yes ]; then
     check "Images can be added to the cache" "$TEST_IMAGE" \
       cache_pull_and_list
+    # The nested-containers check above pulled the same image into the
+    # project's own storage. A project's own copy of an image hides the
+    # cached one, tags included, so drop it and see only the cache.
+    run_agent "$s" claude sh -c 'podman images -a --no-trunc --format "{{.ReadOnly}} {{.ID}}" |
+      awk "\$1==\"true\"{ro[\$2]=1} \$1==\"false\"{rw[\$2]=1} END{for(i in rw) if(i in ro) print i}" |
+      xargs -r podman rmi -f' >/dev/null 2>&1
     check "Agents see cached images as read-only" "$TEST_IMAGE true" \
-      run_agent "$s" claude podman images --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}'
-    check "Agents can run cached images" "cache works" \
-      run_agent "$s" claude podman run --rm "$TEST_IMAGE" echo cache works
+      run_agent "$s" claude podman images --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' "$TEST_IMAGE"
+    check "Agents can run cached images without pulling" "cache works" \
+      run_agent "$s" claude podman run --rm --pull=never "$TEST_IMAGE" echo cache works
   fi
 
   printf '\n'

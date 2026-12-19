@@ -183,7 +183,7 @@ agent() {
   fi
   if [[ $AGENT_CACHE == yes ]]; then
     run+=(
-      -v shared-images:/var/lib/shared:ro
+      -v shared-images:/var/lib/shared:ro,nocopy
       -v "$code/agents/storage.conf:/home/podman/.config/containers/storage.conf:ro"
     )
   fi
@@ -368,7 +368,7 @@ agent-cache() {
     --userns=keep-id:uid=1000,gid=1000 \
     --security-opt label=disable \
     --device /dev/fuse --device /dev/net/tun \
-    -v shared-images:/cache \
+    -v shared-images:/cache:nocopy \
     localhost/claude-dev podman --root /cache --storage-driver overlay \
     --storage-opt overlay.mount_program=/usr/bin/fuse-overlayfs "$@"
 }

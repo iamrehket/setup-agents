@@ -184,6 +184,12 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
   Claude Code package repository, `caddy:2`, `alpine:3`), so that
   `agent-update` brings in fixes. The rules ask agents for pinned tags in
   their own work; this setup itself trades that for staying current.
+- **The image cache** is the volume `shared-images`, filled with
+  `agent-cache pull`; agents see it read-only. A project that pulled the
+  same image itself sees its own copy instead, and the cached tags are
+  hidden there; `podman rmi` the project's copy to use the cache's. Setup
+  checks that `agent-cache` can write to the volume, and offers to recreate
+  it if another user's files are in the way.
 - **`scratch/` is used by the checks**, which start an agent there. Don't
   keep a real project in it.
 - Don't run Claude Code's native installer inside the image: it installs
@@ -199,8 +205,8 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
   supported. Intel Macs (applehv VM type) haven't been tested.
 - Changing the projects folder keeps the wiki's history from the old one;
   the first commit afterwards shows the whole change.
-- Not yet run end to end: the shared image cache, the proxy (its Host
-  matching is tested), the proxy restarting after a machine restart,
+- Not yet run end to end: the proxy (its Host matching is tested), the
+  proxy restarting after a machine restart,
   recreating a machine that shares the wrong folders, and the Keychain
   prompt for adding the token.
 
