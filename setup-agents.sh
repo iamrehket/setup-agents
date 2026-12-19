@@ -772,6 +772,26 @@ step_shell() {
 
 # ------------------------------------------------------------------ rules ---
 
+# seed_wiki_page NAME: add files/wiki/NAME to the wiki if it isn't there.
+# Agents own wiki pages once they exist, so an existing page is left alone.
+# Committed as setup-agents through agent-wiki (hooks off, refuses while a
+# repository is planted in the wiki), so no agent is credited with it.
+seed_wiki_page() {
+  local page=$1 dest="$AGENTS_WORKSPACE/wiki/$1"
+  if [ -e "$dest" ]; then
+    ok "The wiki has $page"
+    return
+  fi
+  cp "$REPO_DIR/files/wiki/$page" "$dest" || { bad "Couldn't add $page to the wiki"; return; }
+  ok "Added $page to the wiki, for agents" && changed "$dest"
+  [ -d "$CONF_DIR/wiki.git" ] || return 0
+  AGENTS_CONFIG_DIR=$CONF_DIR zsh -fc 'source "$1"
+    w=(-c user.name=setup-agents -c user.email=setup-agents@agents.localhost -c commit.gpgsign=false)
+    agent-wiki "${w[@]}" add -- "$2" &&
+      agent-wiki "${w[@]}" commit -q --no-verify -m "Add $2 (setup-agents)" -- "$2"' _ \
+    "$CONF_DIR/agent.zsh" "$page" >/dev/null || warn "Couldn't commit it; the next agent session will."
+}
+
 step_rules() {
   step "Rules for the agents"
   local src="$REPO_DIR/files/agent-rules.md" dest="$AGENTS_WORKSPACE/shared/agent-rules.md"
@@ -791,6 +811,8 @@ step_rules() {
   fi
   info "Agents see it read-only as their personal instructions (for Claude,"
   info "~/.claude/CLAUDE.md). Edit it on the Mac; new agent sessions pick it up."
+
+  seed_wiki_page reaching-services.md
 
   if podman volume exists agent-claude-home 2>/dev/null &&
     podman run --rm --userns=keep-id:uid=1000,gid=1000 -v agent-claude-home:/h:ro \
@@ -933,6 +955,19 @@ cache_podman() {
 
 step_cache() {
   step "Shared image cache"
+  # Older versions mounted storage.conf into the home volume, which left an
+  # empty root-owned file there that breaks Podman in agents once the cache
+  # is off. Only an empty file is removed; one with content is yours.
+  local hv
+  for hv in $(podman volume ls -q 2>/dev/null | grep -E '^agent-[a-z0-9-]+-home$'); do
+    if podman run --rm --user root --userns=keep-id:uid=1000,gid=1000 \
+      -v "$hv:/h" "$CACHE_IMAGE" sh -c '
+        f=/h/.config/containers/storage.conf
+        [ -f "$f" ] && [ ! -s "$f" ] && [ "$(stat -c %u "$f")" = 0 ] && rm -f "$f"' 2>/dev/null; then
+      ok "Removed an empty storage.conf placeholder from $hv"
+      changed "$hv: removed empty .config/containers/storage.conf"
+    fi
+  done
   if [ "$AGENT_CACHE" != yes ]; then
     if podman volume exists shared-images 2>/dev/null; then
       info "Off. The shared-images volume is still there; 'podman volume rm shared-images'"
@@ -1116,11 +1151,17 @@ step_verify() {
   else
     check "AGENT_BASE=3900 opens agent port 3000 at localhost:3900" "HTTP 200" \
       http_probe 3000 http://127.0.0.1:3900/ "" 3900
+    check "Agents started with AGENT_BASE know it" "base=3900" \
+      env AGENT_BASE=3900 zsh -fc 'source "$1"; cd "$2" && agent claude sh -c "echo base=\$AGENT_BASE"' _ \
+      "$CONF_DIR/agent.zsh" "$s"
   fi
 
   if [ "$AGENT_PROXY" = yes ]; then
     check "The proxy reaches an agent by name" "HTTP 200" \
       http_probe 8000 "http://127.0.0.1:$AGENT_PROXY_PORT/" "agent-claude-scratch--8000.localhost"
+    check "Agents know their proxy address" \
+      "http://agent-claude-scratch--PORT.localhost:$AGENT_PROXY_PORT" \
+      run_agent "$s" claude sh -c 'echo "$AGENT_PROXY_URL"'
     check "The proxy refuses unknown addresses" "404" \
       curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$AGENT_PROXY_PORT/"
   fi

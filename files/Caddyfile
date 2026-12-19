@@ -13,6 +13,11 @@
         reverse_proxy {re.a.1}:{re.a.2}
     }
     handle {
-        respond "Unknown agent address" 404
+        respond "Unknown agent address. Use http://agent-<agent>-<project>--<port>.localhost:{http.request.port}/" 404
+    }
+    # A matching address that nothing answered: no such agent is running,
+    # or nothing listens on 0.0.0.0 at that port in it.
+    handle_errors 502 {
+        respond "Nothing answered at {http.request.host}. Check that the agent is running (podman ps), that the service is up, and that it listens on 0.0.0.0 rather than 127.0.0.1." 502
     }
 }

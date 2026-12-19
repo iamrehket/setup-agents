@@ -175,16 +175,23 @@ agent() {
   if [[ $AGENT_GH_TOKEN == yes ]] && _agent_token_secret; then
     run+=(--secret agent-gh-token,type=env,target=GH_TOKEN)
   fi
+  # How the user reaches what the agent runs; the rules tell agents to
+  # answer from these.
   if [[ -n ${AGENT_BASE-} ]]; then
-    run+=(-p "127.0.0.1:$AGENT_BASE-$((AGENT_BASE + 9)):3000-3009")
+    run+=(-p "127.0.0.1:$AGENT_BASE-$((AGENT_BASE + 9)):3000-3009" -e "AGENT_BASE=$AGENT_BASE")
   fi
   if [[ $AGENT_PROXY == yes ]]; then
-    run+=(--network agents)
+    run+=(--network agents
+      -e "AGENT_PROXY_URL=http://agent-$name-$proj--PORT.localhost:$AGENT_PROXY_PORT")
   fi
   if [[ $AGENT_CACHE == yes ]]; then
     run+=(
       -v shared-images:/var/lib/shared:ro,nocopy
-      -v "$code/agents/storage.conf:/home/podman/.config/containers/storage.conf:ro"
+      # Outside the home volume: a file mounted into a volume leaves an
+      # empty root-owned placeholder there, which would break Podman in
+      # every later session once the cache is turned off.
+      -v "$code/agents/storage.conf:/etc/containers/agent-storage.conf:ro"
+      -e CONTAINERS_STORAGE_CONF=/etc/containers/agent-storage.conf
     )
   fi
 

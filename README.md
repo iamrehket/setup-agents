@@ -66,11 +66,10 @@ Claude Code itself.
   `agent-wiki log -p` shows which agent and project changed what. It
   records changes since the last commit: overlapping sessions are credited
   to whichever ends first.
-- `AGENT_BASE=3100 agent ...` makes ports 3000–3009 in the agent reachable
-  at `localhost:3100–3109` on the Mac. Without it no ports are opened.
-- Optional: limits per agent, a GitHub token from the Keychain, a proxy at
-  `http://agent-<name>-<project>--<port>.localhost:8080`, and a shared
-  read-only image cache (`agent-cache pull <image>`).
+- Services an agent runs are reachable from the Mac through the proxy or
+  `AGENT_BASE`; see [Opening what an agent runs](#opening-what-an-agent-runs).
+- Optional: limits per agent, a GitHub token from the Keychain, the proxy,
+  and a shared read-only image cache (`agent-cache pull <image>`).
 
 **Which folder is the project.** The nearest folder, from where you start
 up, that has a `.git`, so the agent gets the whole repository and can
@@ -88,6 +87,56 @@ worktree points back to the folder you're in: the worktree's own `.git`
 file is agent-writable and could otherwise point another project's
 repository into the container.
 
+## Opening what an agent runs
+
+Ask the agent: "how do I open it?" It knows its own addresses (below) and
+answers with the URL.
+
+**With the proxy** (chosen in setup), every port in every agent has an
+address, with nothing to set up per session:
+
+```
+http://agent-<agent>-<project>--<port>.localhost:8080
+```
+
+`8080` is the proxy port you chose. A dev server on port 5173 in Claude's
+container for `~/workspace/my_app` is at
+`http://agent-claude-my-app--5173.localhost:8080`. `podman ps` lists the
+container names. macOS sends every `*.localhost` name to the Mac itself, so
+browsers and curl need no DNS setup.
+
+**With `AGENT_BASE`**, ports 3000–3009 in the agent are published at
+`localhost:<AGENT_BASE>`–`<AGENT_BASE + 9>`:
+
+```bash
+AGENT_BASE=3100 agent claude claude   # port 3000 in the agent is localhost:3100
+```
+
+Use it when a tool needs a plain `localhost:port`, such as an OAuth
+callback. Without it no ports are published.
+
+**What makes it work:**
+- The service listens on `0.0.0.0`, not `127.0.0.1`: the proxy is another
+  container.
+- Dev servers that check the hostname must accept `.localhost` (Vite's
+  `server.allowedHosts`, Django's `ALLOWED_HOSTS`).
+- A service in a container the agent started must have its port published
+  on the agent (`podman run -p 8000:8000 ...`).
+- Sessions started before the proxy was turned on aren't on its network;
+  start them again.
+
+The proxy says what went wrong. A 404 ("Unknown agent address") means the
+address isn't of that form. A 502 ("Nothing answered at ...") means it is,
+but no agent by that name is running, or nothing listens on that port in
+it.
+
+**What agents are told.** `agent` sets `AGENT_PROXY_URL` (for example
+`http://agent-claude-my-app--PORT.localhost:8080`) and `AGENT_BASE` in the
+container. The rules file tells agents to answer from those. The details
+above are in the wiki page `reaching-services.md`, which setup adds if it's
+missing; agents can add what they learn to it. The address itself comes
+from the environment, not the page, because any agent can edit the wiki.
+
 ## What it changes
 
 | Where | What |
@@ -96,7 +145,7 @@ repository into the container.
 | `~/.zshrc` | one line that loads `agent.zsh`; offers to remove older `agent` functions it can parse safely (backed up first) |
 | `~/.config/containers/containers.conf` | `cpus`, `memory`, `disk_size`, `volumes` under `[machine]`; nothing else (backed up first) |
 | The Podman machine | creates it, or resizes it with a stop and start (asks first); recreates it only if it shares the wrong folders (asks, offers to back up volumes); turns on `podman-restart` in it if you choose the proxy |
-| `<projects>/` | `shared/`, `wiki/`, `scratch/` (used by the checks), `agents/` (proxy and cache config) |
+| `<projects>/` | `shared/`, `wiki/`, `scratch/` (used by the checks), `agents/` (proxy and cache config); the rules file `shared/agent-rules.md` and the wiki page `wiki/reaching-services.md`, each only if missing (an existing rules file is replaced only if you agree) |
 | Keychain | `agent-gh-token`, only if you choose the token and enter it at the prompt |
 
 The functions and image definitions live outside the projects folder on
@@ -205,8 +254,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
   supported. Intel Macs (applehv VM type) haven't been tested.
 - Changing the projects folder keeps the wiki's history from the old one;
   the first commit afterwards shows the whole change.
-- Not yet run end to end: the proxy (its Host matching is tested), the
-  proxy restarting after a machine restart,
+- Not yet run end to end: the proxy restarting after a machine restart,
   recreating a machine that shares the wrong folders, and the Keychain
   prompt for adding the token.
 
