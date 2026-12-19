@@ -777,13 +777,34 @@ step_shell() {
 # Committed as setup-agents through agent-wiki (hooks off, refuses while a
 # repository is planted in the wiki), so no agent is credited with it.
 seed_wiki_page() {
-  local page=$1 dest="$AGENTS_WORKSPACE/wiki/$1"
+  local page=$1 wiki="$AGENTS_WORKSPACE/wiki" dest tmp
+  dest="$wiki/$page"
+  # Agents write here. A symlink they planted (even a dangling one, which
+  # -e misses) counts as the page being there: cp would follow it and
+  # write outside the wiki. The page goes in by renaming a new file into
+  # place: a rename never writes through a symlink at $dest. (macOS mv -n
+  # does replace a dangling one planted meanwhile; the page then lands in
+  # the wiki in its place, and nothing outside is touched.)
+  if [ -L "$dest" ]; then
+    warn "$page in the wiki is a symlink; left alone."
+    return
+  fi
   if [ -e "$dest" ]; then
     ok "The wiki has $page"
     return
   fi
-  cp "$REPO_DIR/files/wiki/$page" "$dest" || { bad "Couldn't add $page to the wiki"; return; }
-  ok "Added $page to the wiki, for agents" && changed "$dest"
+  tmp=$(mktemp "$wiki/.setup-agents.XXXXXX") || { bad "Couldn't add $page to the wiki"; return; }
+  # mv -n succeeds without moving when $dest appeared meanwhile; $tmp then
+  # still exists, and it's removed.
+  if cat "$REPO_DIR/files/wiki/$page" >"$tmp" && chmod 644 "$tmp" &&
+    mv -n "$tmp" "$dest" && [ ! -e "$tmp" ]; then
+    ok "Added $page to the wiki, for agents"
+    changed "$dest"
+  else
+    rm -f "$tmp"
+    bad "Couldn't add $page to the wiki"
+    return
+  fi
   [ -d "$CONF_DIR/wiki.git" ] || return 0
   AGENTS_CONFIG_DIR=$CONF_DIR zsh -fc 'source "$1"
     w=(-c user.name=setup-agents -c user.email=setup-agents@agents.localhost -c commit.gpgsign=false)
