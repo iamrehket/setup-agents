@@ -82,40 +82,68 @@ projects folder; it can't see code your Mac shell runs. For the same reason
 `agent` refuses to start in `shared/`, `wiki/` or `agents/`, checking the
 real path (symlinks resolved, letter case ignored, as APFS ignores it).
 
+## What this protects, and what it doesn't
+
+This keeps an agent's mistakes and most of its mischief inside a container.
+It is not a hardened sandbox, and it doesn't make it safe to run what an
+agent wrote.
+
+**An agent can't, from its container:**
+- read your home folder, SSH keys, cloud credentials or Keychain;
+- see projects other than the one it was started in (the projects folder
+  as a whole isn't mounted; an agent in a git worktree also gets the main
+  repository's `.git`);
+- write to `/shared`, its rules file, or the shell functions you run;
+- reach the Podman on your Mac: containers it starts run inside its own.
+
+**It can:**
+- **Reach the network:** the internet, your local network, and every service
+  listening on the Mac's localhost. Keep Claude's permission prompts on.
+- **Run code on your Mac through what it leaves behind.** Anything you run
+  on the Mac in a folder an agent wrote to runs the agent's version: the
+  code, builds, test runners, and plain `git` itself. Agents commit, so
+  they have the project's `.git` read-write (for a worktree, the main
+  repository's `.git`, shared by all its worktrees), and git runs hooks and
+  commands named there. Making `.git/config` and `.git/hooks` read-only
+  doesn't help: git also follows redirects inside `.git`, such as a
+  `commondir` file, to config an agent writes elsewhere (tested). **Treat a
+  project an agent has worked on as untrusted on your Mac**, git included,
+  until you've reviewed the changes, or do that work in a container.
+- **Affect its own sessions in other projects.** One agent's projects share
+  a home volume, by choice (one Claude sign-in): settings, hooks, skills
+  and conversation history in `~/.claude` are shared and writable, so one
+  project's session can read another's history or change what later
+  sessions do. The rules file is the exception: it's mounted read-only.
+- **Read the GitHub token**, if you give it one: it's `$GH_TOKEN` in the
+  agent (masked in `podman inspect`). Use a fine-grained token limited to
+  the repositories agents need.
+- **Reach everything in the projects folder, if it escapes its container.**
+  The VM sees the whole projects folder. The shell functions and the wiki's
+  git repository live outside it so a VM-level compromise can't rewrite
+  them.
+
+**The wiki** is shared by every agent and project, so it gets more care.
+Its git repository lives in `~/.config/agents/wiki.git`, out of the VM's
+reach, and `agent-wiki` and the session-end commit run git with hooks,
+fsmonitor and submodules off, and with filter, diff and merge drivers
+disabled for the wiki's files. While any git repository exists inside the
+wiki, nothing is recorded and `agent-wiki` refuses to run; `--verify` fails
+too. A `.git` found in the wiki during setup isn't reused: it's moved aside
+to `~/.config/agents/wiki.git.untrusted-*`.
+
 ## Things to know
 
-- **Memory tops out at 60 GB** when the VM type is libkrun (the script
-  checks). krunkit refuses more, and Podman reports only
-  `krunkit exited unexpectedly with exit code 1`.
+- **Memory tops out at 60 GB** with the libkrun VM type on the Mac this was
+  built on (krunkit 1.3.2, 128 GB of memory); the script caps the question
+  there. krunkit refuses more, and Podman reports only
+  `krunkit exited unexpectedly with exit code 1`. If your limit differs,
+  run krunkit by hand to see its message (`podman machine start
+  --log-level debug` shows the command line).
 - **Shared folders are fixed when the machine is created.** The machine sees
   only your projects folder. Changing that means recreating the machine,
   which deletes its images, volumes and secrets.
 - **The token** is copied from the Keychain into a Podman secret each time
-  an agent starts, so it's `$GH_TOKEN` in the agent but masked in
-  `podman inspect`. The agent itself can still read it; use a fine-grained
-  token limited to the repositories agents need.
-- **Agents share a home volume** across projects, by choice: one Claude
-  sign-in for everything. The cost is that a session in one project can
-  change settings or hooks that later sessions in other projects use. The
-  rules file is mounted read-only, but the rest of `~/.claude` isn't.
-- **Git runs what a repo's `.git` tells it to.** Hooks, and commands named
-  in `.git/config` such as `core.fsmonitor`, run on the Mac when you use git
-  there. Agents can write to every folder they have read-write, so the wiki
-  keeps its repository outside (see `agent-wiki`). `agent-wiki` and the
-  session-end commit also skip all git hooks and fsmonitor, and the
-  repository's `info/attributes` turns off filter, diff and merge drivers a
-  planted `.gitattributes` could pick from your global config. A `.git`
-  already in the wiki isn't reused: setup moves it aside to
-  `~/.config/agents/wiki.git.untrusted-*` and starts a fresh repository.
-  `agent` warns, and `--verify` fails, if a `.git` turns up anywhere in the
-  wiki. Project folders are
-  different, by choice: agents commit, so they get the project's `.git`
-  read-write (for a worktree, the main repository's `.git`, shared by all its
-  worktrees). Running git, a build or the code itself on the Mac in a
-  project an agent has worked on runs whatever it left there, hooks
-  included. Review agent changes before running them outside a container.
-- **What agents can reach:** the internet, your local network, and every
-  service on the Mac's localhost. Keep Claude's permission prompts on.
+  an agent starts.
 - Don't run Claude Code's native installer inside the image: it installs
   into the shared home volume and deletes versions other sessions may use.
 

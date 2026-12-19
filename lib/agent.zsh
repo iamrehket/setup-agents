@@ -47,7 +47,10 @@ _agent_project_dir() {
 # The .git file is agent-writable, so it alone proves nothing: an agent
 # could point it at another project's repository. The proof is the main
 # repository's own record of the worktree (worktrees/<id>/gitdir), which
-# must point back to this folder; an agent working elsewhere can't write it.
+# must point back to this folder. That record must sit outside this project
+# (an agent can forge a whole chain inside its own folder, with commondir
+# pointing at a parent like ~/workspace/forks), and the repository it names
+# must be a .git folder, not a folder of projects.
 _agent_worktree_common() {
   local dir=$1 code=$2 line gd back common p
   [[ -f $dir/.git ]] || return 0
@@ -66,9 +69,17 @@ _agent_worktree_common() {
     print -ru2 -- "agent: $dir/.git names a worktree that belongs to another folder; git won't work in the agent."
     return 0
   fi
+  if _agent_under "$gd" "$dir"; then
+    print -ru2 -- "agent: $dir/.git points to a worktree record inside the project itself; git won't work in the agent."
+    return 0
+  fi
   IFS= read -r common <"$gd/commondir"
   [[ $common == /* ]] || common=$gd/$common
   common=${common:A}
+  if [[ ${(L)common:t} != .git ]]; then
+    print -ru2 -- "agent: this worktree's repository, $common, isn't a .git folder; git won't work in the agent."
+    return 0
+  fi
   if ! _agent_under "$gd" "$common" || ! _agent_under "$common" "$code" ||
      [[ ${(L)common} == ${(L)code} ]]; then
     print -ru2 -- "agent: this worktree's repository, $common, is outside $code; git won't work in the agent."
